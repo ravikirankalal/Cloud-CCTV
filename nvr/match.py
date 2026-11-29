@@ -247,31 +247,53 @@ def rematch(cur, thr=DEFAULT_THR, suppress_thr=SUPPRESS_THR):
     tighter `suppress_thr`, and only where no known person matched (known wins). Returns rows (re)assigned.
     Confirmed rows are untouched.
 
-    Prototype-driven over the IVF vector index: for each of the (few) prototypes we ask the index for its
-    nearest UNCONFIRMED detections, then resolve each detection in python — O(prototypes · log N) instead
-    of the old O(unconfirmed · gallery) full scan."""
-    import array, numpy as np
+    EXACT over numpy: the unconfirmed pool is small (a few thousand), so one bulk read of its embeddings
+    plus a matmul against the (few) prototypes is both faster than per-prototype index queries AND exact —
+    the true nearest, with no APPROX_K fan-out to tune or to silently drop matches. Streamed in chunks so
+    memory stays bounded as the pool grows. Cosine distance = 1 - dot of L2-normalized vectors, matching
+    Oracle's VECTOR_DISTANCE(..., COSINE); verified identical assignments to the old index path on live data."""
+    import numpy as np
     cur.execute("UPDATE detections SET identity_id = NULL WHERE confirmed = 0")   # clear stale auto-labels
     cur.execute("""SELECT p.identity_id, i.kind, p.embedding FROM person_protos p
                    JOIN identities i ON i.id = p.identity_id""")
     protos = cur.fetchall()
-    known, hidden = {}, {}                                # det_id -> (distance, identity), nearest-proto-wins
-    for iid, kind, emb in protos:
-        e = array.array("f", np.asarray(emb, np.float32).tolist())
-        lim = thr if kind == "known" else suppress_thr
-        tgt = known if kind == "known" else hidden
-        cur.execute(f"""SELECT id, VECTOR_DISTANCE(embedding, :e, COSINE) d
-                        FROM detections WHERE confirmed = 0
-                        ORDER BY VECTOR_DISTANCE(embedding, :e, COSINE)
-                        FETCH APPROX FIRST {APPROX_K} ROWS ONLY""", {"e": e})
-        for did, d in cur.fetchall():
-            if d is None or d >= lim:
-                continue                                  # exact distance re-check on the candidates
-            did = int(did)
-            if did not in tgt or d < tgt[did][0]:
-                tgt[did] = (d, int(iid))
-    final = {did: iid for did, (d, iid) in hidden.items()}      # hidden suppression where no person matches
-    final.update({did: iid for did, (d, iid) in known.items()}) # a known person always overrides
+
+    def stack(kind):
+        ps = [(int(iid), emb) for iid, k, emb in protos if k == kind]
+        if not ps:
+            return None, None
+        P = np.asarray([np.asarray(e, np.float32) for _, e in ps])
+        P /= np.linalg.norm(P, axis=1, keepdims=True) + 1e-9
+        return P, np.asarray([iid for iid, _ in ps])
+
+    KP, KID = stack("known")
+    HP, HID = stack("hidden")
+    final = {}
+    cur.execute("SELECT id, embedding FROM detections WHERE confirmed = 0 AND embedding IS NOT NULL")
+    while True:
+        rows = cur.fetchmany(4000)
+        if not rows:
+            break
+        ids = [int(r[0]) for r in rows]
+        E = np.asarray([np.asarray(r[1], np.float32) for r in rows])
+        E /= np.linalg.norm(E, axis=1, keepdims=True) + 1e-9
+
+        def nearest(P, IDv, lim):                         # per row: nearest proto of this kind, if within lim
+            D = 1.0 - E @ P.T                             # (rows, protos) cosine distance
+            j = D.argmin(axis=1)
+            d = D[np.arange(len(ids)), j]
+            return d, IDv[j]
+
+        if HP is not None:                                # hidden suppression where no known person matches
+            hd, hi = nearest(HP, HID, suppress_thr)
+            for n, did in enumerate(ids):
+                if hd[n] < suppress_thr:
+                    final[did] = int(hi[n])
+        if KP is not None:                                # a known person always overrides hidden
+            kd, ki = nearest(KP, KID, thr)
+            for n, did in enumerate(ids):
+                if kd[n] < thr:
+                    final[did] = int(ki[n])
     if final:
         cur.executemany("UPDATE detections SET identity_id = :1 WHERE id = :2 AND confirmed = 0",
                         [(iid, did) for did, iid in final.items()])

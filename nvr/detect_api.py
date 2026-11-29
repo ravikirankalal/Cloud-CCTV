@@ -337,9 +337,15 @@ def det_times(frm, to):
 
 def unassign(det_ids):
     def w(cur):
+        idents = set()                            # the people losing a crop — only their galleries change
         for did in det_ids:
+            cur.execute("SELECT identity_id FROM detections WHERE id = :1", [int(did)])
+            r = cur.fetchone()
+            if r and r[0] is not None:
+                idents.add(int(r[0]))
             match.unassign(cur, did)
-        match.rebuild_protos(cur)                 # affected people's galleries changed; re-propagate
+        for iid in idents:
+            match.rebuild_protos(cur, iid)        # rebuild only the affected people, not every person's gallery
         match.rematch(cur)
         return {"ok": True, "count": len(det_ids)}
     return db(w, write=True)
@@ -468,7 +474,8 @@ def reject(det_ids):
     def w(cur):
         for did in det_ids:
             match.dismiss_cluster(cur, did)
-        match.rebuild_protos(cur)                 # refresh the 'not a person' gallery
+        for (hid,) in cur.execute("SELECT id FROM identities WHERE kind = 'hidden'").fetchall():
+            match.rebuild_protos(cur, int(hid))   # only the 'not a person' gallery changed, not every person's
         match.rematch(cur)                        # auto-suppress other detections matching the dismissed junk
         return {"ok": True, "count": len(det_ids)}
     return db(w, write=True)
