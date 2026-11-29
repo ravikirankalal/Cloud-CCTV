@@ -91,13 +91,45 @@ def db(fn, write=False):
 # ---- person crops are STATIC files written by the detector (detect_service._save_crop) ----
 # Serving them straight from disk means no ffmpeg and no Oracle on the image path: the gallery
 # stays fast and can never stall the service, and a crop survives even after its segment is gone.
-def crop_file(det_id):
-    p = os.path.join(CROP_DIR, f"{det_id}.jpg")
-    return p if os.path.exists(p) else None
+# A people-grid call checks crop existence for up to thousands of rows (unknowns scans the whole unknown
+# pool, person/group up to 500). One os.path.exists per row is a syscall each; on a cold cache that was the
+# bulk of a slow first load. Instead keep a cached SET of crop ids (one scandir, refreshed on a short TTL)
+# and test membership in memory. A cache MISS still falls back to a real stat, so a crop written since the
+# last scan is never hidden — the cache only removes stats on the common hit, it never adds a false negative.
+CROP_TTL = float(os.environ.get("DETAPI_CROP_TTL", "20"))
+_crop_ids = set()
+_crop_ids_at = 0.0
+_crop_lock = threading.Lock()
+
+
+def _crop_set():
+    global _crop_ids, _crop_ids_at
+    if time.time() - _crop_ids_at > CROP_TTL:
+        with _crop_lock:
+            if time.time() - _crop_ids_at > CROP_TTL:        # one scan even if many threads race in
+                try:
+                    _crop_ids = {int(e.name[:-4]) for e in os.scandir(CROP_DIR)
+                                 if e.name.endswith(".jpg") and e.name[:-4].isdigit()}
+                    _crop_ids_at = time.time()
+                except OSError:
+                    pass
+    return _crop_ids
 
 
 def has_crop(det_id):
-    return os.path.exists(os.path.join(CROP_DIR, f"{det_id}.jpg"))
+    did = int(det_id)
+    if did in _crop_set():
+        return True
+    p = os.path.join(CROP_DIR, f"{did}.jpg")               # miss: verify for real so a new crop isn't hidden
+    if os.path.exists(p):
+        _crop_ids.add(did)
+        return True
+    return False
+
+
+def crop_file(det_id):
+    p = os.path.join(CROP_DIR, f"{det_id}.jpg")
+    return p if os.path.exists(p) else None
 
 
 def _cover(cur, ident_id):
@@ -305,9 +337,15 @@ def det_times(frm, to):
 
 def unassign(det_ids):
     def w(cur):
+        idents = set()                            # the people losing a crop — only their galleries change
         for did in det_ids:
+            cur.execute("SELECT identity_id FROM detections WHERE id = :1", [int(did)])
+            r = cur.fetchone()
+            if r and r[0] is not None:
+                idents.add(int(r[0]))
             match.unassign(cur, did)
-        match.rebuild_protos(cur)                 # affected people's galleries changed; re-propagate
+        for iid in idents:
+            match.rebuild_protos(cur, iid)        # rebuild only the affected people, not every person's gallery
         match.rematch(cur)
         return {"ok": True, "count": len(det_ids)}
     return db(w, write=True)
@@ -436,7 +474,8 @@ def reject(det_ids):
     def w(cur):
         for did in det_ids:
             match.dismiss_cluster(cur, did)
-        match.rebuild_protos(cur)                 # refresh the 'not a person' gallery
+        for (hid,) in cur.execute("SELECT id FROM identities WHERE kind = 'hidden'").fetchall():
+            match.rebuild_protos(cur, int(hid))   # only the 'not a person' gallery changed, not every person's
         match.rematch(cur)                        # auto-suppress other detections matching the dismissed junk
         return {"ok": True, "count": len(det_ids)}
     return db(w, write=True)
@@ -598,6 +637,28 @@ class H(BaseHTTPRequestHandler):
             return self.err(500, str(e))
 
 
+# Oracle on the tiny detect box has a small buffer/cursor cache: after the People page has been idle a
+# while the detections blocks age out, so the FIRST load reparses and reads from disk (measured ~0.2-0.8s)
+# before every later call is <30ms. A lightweight keep-warm loop runs the same read paths every
+# WARM_INTERVAL so the plans and hot blocks stay resident and the first user load is already warm. It also
+# refreshes the crop-id cache. Shares the one serialized connection, so it never runs concurrently with a
+# user request; the queries are the fast warm ones (<30ms), negligible on the box. Set interval 0 to disable.
+WARM_INTERVAL = float(os.environ.get("DETAPI_WARM_INTERVAL", "45"))
+
+
+def _warm_loop():
+    while True:
+        try:
+            _crop_set()
+            people(); unknowns(UNKNOWN_LIMIT); training()
+        except Exception:
+            pass
+        time.sleep(WARM_INTERVAL)
+
+
 if __name__ == "__main__":
-    print(f"detect-api on {HOST}:{PORT}", flush=True)
+    print(f"detect-api on {HOST}:{PORT} (warm every {WARM_INTERVAL}s)" if WARM_INTERVAL > 0
+          else f"detect-api on {HOST}:{PORT}", flush=True)
+    if WARM_INTERVAL > 0:
+        threading.Thread(target=_warm_loop, daemon=True).start()
     ThreadingHTTPServer((HOST, PORT), H).serve_forever()
